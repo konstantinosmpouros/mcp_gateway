@@ -1,0 +1,46 @@
+# Smokescreen egress proxy — an app's one door out for MCP traffic (see the
+# Dockerfile header). Fixed project name, so it doesn't follow the folder.
+#
+# Run: docker compose up -d --build
+# A client container joins the `mcp_egress` network (declare it `external` in
+# the client's compose) and sets http://mcp_egress:4750 as its HTTP proxy;
+# that network is internal, so the proxy is the client's only way out. From
+# this machine: curl -x http://127.0.0.1:4750 https://example.com
+#
+# This compose runs the LOCAL config (private ranges allowed, for a test
+# server on the laptop or the LAN). In production run the image as built: it
+# uses the strict smokescreen.yaml (drop `command` and `volumes`).
+name: mcp_egress
+
+services:
+
+  mcp_egress: # 4750
+    image: mcp_egress
+    build:
+      context: .
+      dockerfile: Dockerfile
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["--config-file", "/etc/smokescreen.local.yaml"]
+    volumes:
+      - ./smokescreen.local.yaml:/etc/smokescreen.local.yaml:ro
+    # Loopback only, for trying it from this machine.
+    ports:
+      - "127.0.0.1:4750:4750"
+    restart: unless-stopped
+    networks:
+      - mcp_egress
+      - mcp_egress_out
+
+
+networks:
+  # Clients ↔ proxy only, and internal: no route out but the proxy. Fixed name
+  # so client stacks can join it as `external`.
+  mcp_egress:
+    name: mcp_egress
+    internal: true
+  # The proxy's own route to the internet, and nothing else's.
+  mcp_egress_out:

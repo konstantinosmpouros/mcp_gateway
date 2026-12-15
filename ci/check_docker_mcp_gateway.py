@@ -1,9 +1,12 @@
-"""Static checks on the gateway's catalog, config and compose files.
+"""Static checks on the Docker MCP Gateway implementation's files.
 
-Run from the repo root: python ci/check_config.py
+Run from the repo root: python ci/check_docker_mcp_gateway.py
+It exists because the gateway only fails on these mistakes at run time (a
+server id it cannot find, a tag that moved upstream); CI catches them first.
 Exits non-zero, listing every problem, when:
-- a YAML file does not parse;
-- the two compose files disagree on the gateway image or the --servers list;
+- a YAML file does not parse, or has the wrong top-level shape;
+- the compose file's gateway image is not a fixed tag or digest;
+- the compose file has no single --servers= flag;
 - an active server (--servers) is missing from mcp_catalog.yaml;
 - an active server's image is not pinned by digest (@sha256:).
 """
@@ -14,17 +17,19 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-COMPOSE_FILES = ("docker-compose.yaml", "docker-compose-denis.yaml")
+IMPL = ROOT / "implementations" / "docker-mcp-gateway"
 SERVICE = "mcp_gateway"
 SERVERS_FLAG = "--servers="
 
 
 def load(name: str) -> object:
-    with (ROOT / name).open(encoding="utf-8") as fh:
+    """Parse one YAML file of the implementation."""
+    with (IMPL / name).open(encoding="utf-8") as fh:
         return yaml.safe_load(fh)
 
 
 def gateway(compose: dict) -> tuple[str, list[str]]:
+    """Return the gateway service's image and its active server ids."""
     service = compose["services"][SERVICE]
     flags = [arg for arg in service["command"] if arg.startswith(SERVERS_FLAG)]
     if len(flags) != 1:
@@ -34,6 +39,7 @@ def gateway(compose: dict) -> tuple[str, list[str]]:
 
 
 def main() -> int:
+    """Run every check and report all problems at once."""
     errors: list[str] = []
 
     catalog = load("mcp_catalog.yaml")
@@ -46,23 +52,17 @@ def main() -> int:
     if config is not None and not isinstance(config, dict):
         errors.append("mcp_config.yaml: top level must be a mapping")
 
-    found: dict[str, tuple[str, list[str]]] = {}
-    for name in COMPOSE_FILES:
-        try:
-            found[name] = gateway(load(name))
-        except (KeyError, TypeError, ValueError) as exc:
-            errors.append(f"{name}: cannot read the {SERVICE} service: {exc!r}")
+    active: list[str] = []
+    try:
+        image, active = gateway(load("docker-compose.yaml"))
+        tag = image.rsplit(":", 1)[-1] if ":" in image else ""
+        if "@sha256:" not in image and (not tag or tag == "latest"):
+            errors.append(f"gateway image is not pinned to a fixed tag: {image!r}")
+    except (KeyError, TypeError, ValueError) as exc:
+        errors.append(f"docker-compose.yaml: cannot read the {SERVICE} service: {exc!r}")
 
-    if len(found) == len(COMPOSE_FILES):
-        (local_image, local_servers), (denis_image, denis_servers) = (
-            found[n] for n in COMPOSE_FILES
-        )
-        if local_image != denis_image:
-            errors.append(f"gateway image differs: {local_image} vs {denis_image}")
-        if local_servers != denis_servers:
-            errors.append(f"--servers differs: {local_servers} vs {denis_servers}")
-
-    active = sorted({s for _, servers in found.values() for s in servers})
+    if not active:
+        errors.append("no active server in --servers")
     for server in active:
         entry = registry.get(server)
         if not isinstance(entry, dict):

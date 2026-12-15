@@ -1,15 +1,14 @@
-name: CI/CD
+name: CI
 
-# CI/CD for the MCP gateway. Two jobs:
-#   validate  every push and PR: compose config, yamllint, catalog checks, LF,
-#             shellcheck of the deploy script. No image is built or pushed: the
-#             gateway runs the upstream docker/mcp-gateway image.
-#   deploy    push to main that changed docker-compose-denis.yaml,
-#             mcp_catalog.yaml or mcp_config.yaml, or Run workflow on main;
-#             owner only: SSH to Dennis with a forced-command key that can only
-#             run /opt/deploy/mcp_gateway.sh <sha> (deploy/dennis-deploy.sh):
-#             checkout → compose pull + up -d → wait for the healthcheck
-#             (CLAUDE.md § CD to Dennis).
+# CI for the MCP gateway implementations (implementations/<name>/). Nothing is
+# pushed or deployed from this repo: an app that uses an implementation builds
+# or pins it in its own release flow.
+#   validate            every push and PR: LF, yamllint, compose config of
+#                       every implementation.
+#   docker-mcp-gateway  catalog and compose consistency (servers pinned).
+#   smokescreen-egress  build the image on amd64 and arm64, Trivy scan, then a
+#                       live check: the metadata address is refused, a public
+#                       HTTPS site goes through.
 on:
   push:
     branches:
@@ -25,23 +24,15 @@ jobs:
     name: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    outputs:
-      deploy: ${{ steps.changes.outputs.deploy }}
     steps:
       - name: Checkout code
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
-        with:
-          fetch-depth: 0 # full history for the deploy diff below
 
-      # The real secret is gitignored; compose only needs a file at the path.
-      - name: Dummy secret file
-        run: cp mcp_secret.example.env mcp_secret.env
-
-      - name: Compose config (local)
-        run: docker compose -f docker-compose.yaml config -q
-
-      - name: Compose config (Dennis)
-        run: docker compose -f docker-compose-denis.yaml config -q
+      - name: LF line endings
+        run: |
+          if git ls-files -z | xargs -0 grep -lI $'\r' ; then
+            echo "CRLF line endings in the files above"; exit 1
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -57,147 +48,102 @@ jobs:
         run: >-
           yamllint --strict -d
           "{extends: relaxed, rules: {line-length: disable, trailing-spaces: disable, indentation: disable, empty-lines: disable}}"
-          mcp_catalog.yaml mcp_config.yaml docker-compose.yaml docker-compose-denis.yaml .github/workflows/pipeline.yml
+          implementations .github/workflows/pipeline.yml
+
+      # The real secret is gitignored; compose only needs a file at the path.
+      - name: Compose config (every implementation)
+        run: |
+          cp implementations/docker-mcp-gateway/mcp_secret.example.env \
+             implementations/docker-mcp-gateway/mcp_secret.env
+          for compose in implementations/*/docker-compose.yaml; do
+            echo "== $compose"
+            docker compose -f "$compose" config -q
+          done
+
+  docker-mcp-gateway:
+    name: docker-mcp-gateway
+    needs: [validate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install checkers
+        run: pip install "PyYAML==6.0.2"
 
       - name: Catalog and compose consistency
-        run: python ci/check_config.py
+        run: python ci/check_docker_mcp_gateway.py
 
-      - name: LF line endings
-        run: |
-          if git ls-files -z | xargs -0 grep -lI $'\r' ; then
-            echo "CRLF line endings in the files above"; exit 1
-          fi
-
-      # shellcheck is preinstalled on GitHub's Ubuntu runners.
-      - name: shellcheck the deploy script
-        run: shellcheck deploy/dennis-deploy.sh
-
-      # Deploy when a deployed file changed on main (git diff of the push
-      # range), or on Run workflow from main. Same step in sandbox.
-      - name: Deploy? (a deployed file changed on main)
-        id: changes
-        env:
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          DEPLOY_PATHS: docker-compose-denis.yaml mcp_catalog.yaml mcp_config.yaml
-        run: |
-          read -ra paths <<<"$DEPLOY_PATHS"
-          deploy=false
-          if [ "$REF" = refs/heads/main ]; then
-            if [ "$EVENT" = workflow_dispatch ]; then
-              deploy=true
-            elif [ "$EVENT" = push ]; then
-              if [ -z "$PUSH_BEFORE" ] || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-                deploy=true # no usable base: can't tell, so don't skip a deploy
-              elif ! git diff --quiet "$PUSH_BEFORE" "$GITHUB_SHA" -- "${paths[@]}"; then
-                deploy=true
-              fi
-            fi
-          fi
-          echo "deploy=$deploy" | tee -a "$GITHUB_OUTPUT"
-
-  # CD — deploys this commit to Dennis over SSH; builds nothing. The key in
-  # DENNIS_SSH_KEY is pinned on Dennis to a forced command, so all it can do is
-  # run /opt/deploy/mcp_gateway.sh with this sha (deploy/dennis-deploy.sh).
-  # Same job in sandbox and mcp_gateway; runbook: CLAUDE.md § CD to Dennis.
-  deploy:
-    name: deploy
+  smokescreen-egress:
+    name: smokescreen-egress (${{ matrix.arch }})
     needs: [validate]
-    # Only this repo (never a fork) and only the owner; pull requests never get
-    # here (`deploy` is true only for push / Run workflow on main).
-    if: >-
-      needs.validate.outputs.deploy == 'true'
-      && github.repository == 'konstantinosmpouros/mcp_gateway'
-      && github.actor == github.repository_owner
-    # Secrets scoped to the `production` environment (main only, no reviewers):
-    # only this job, on main, can read the deploy key. No approval step.
-    environment: production
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
-    concurrency:
-      group: deploy-dennis
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      id-token: write # OIDC token → Tailscale workload identity
+    env:
+      IMAGE: mcp_egress:ci
+      # Same pinned scanner as mAgenticX's release.
+      TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa
     steps:
-      # Fail closed: only the repository owner can ship to production (also
-      # covers a re-run started by someone else).
-      - name: Only the repository owner can deploy
-        env:
-          ACTOR: ${{ github.triggering_actor }}
-          OWNER: ${{ github.repository_owner }}
+      - name: Checkout code
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Build
+        run: docker build --pull -t "$IMAGE" implementations/smokescreen-egress
+
+      # Blocks fixable CRITICALs only.
+      - name: Trivy scan
         run: |
-          if [ "$ACTOR" != "$OWNER" ]; then
-            echo "::error::Deploys are started by $OWNER only (this run was started by $ACTOR)."
-            exit 1
-          fi
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
+            image --scanners vuln --severity CRITICAL --ignore-unfixed \
+            --exit-code 1 --no-progress "$IMAGE"
 
-      # The key and the pinned host key go to $RUNNER_TEMP with umask 077;
-      # nothing here is echoed (no set -x).
-      - name: Write the SSH key and the pinned host key
-        env:
-          SSH_HOST: ${{ secrets.DENNIS_SSH_HOST }}
-          SSH_USER: ${{ secrets.DENNIS_SSH_USER }}
-          SSH_KEY: ${{ secrets.DENNIS_SSH_KEY }}
-          SSH_KNOWN_HOSTS: ${{ secrets.DENNIS_SSH_KNOWN_HOSTS }}
-          TS_CLIENT: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          TS_AUDIENCE: ${{ secrets.TS_AUDIENCE }}
+      # The image's own (strict) config, as in production.
+      - name: Start the proxy and wait for its healthcheck
         run: |
-          missing=""
-          [ -n "$SSH_HOST" ] || missing="$missing DENNIS_SSH_HOST"
-          [ -n "$SSH_USER" ] || missing="$missing DENNIS_SSH_USER"
-          [ -n "$SSH_KEY" ] || missing="$missing DENNIS_SSH_KEY"
-          [ -n "$SSH_KNOWN_HOSTS" ] || missing="$missing DENNIS_SSH_KNOWN_HOSTS"
-          [ -n "$TS_CLIENT" ] || missing="$missing TS_OAUTH_CLIENT_ID"
-          [ -n "$TS_AUDIENCE" ] || missing="$missing TS_AUDIENCE"
-          if [ -n "$missing" ]; then
-            echo "::error::Secret(s) not set in the production environment:$missing (Settings → Environments → production → Environment secrets)."
-            exit 1
-          fi
-          umask 077
-          dir="$RUNNER_TEMP/dennis-ssh"
-          mkdir -p "$dir"
-          printf '%s\n' "$SSH_KEY" > "$dir/id_ed25519"
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$dir/known_hosts"
+          docker run -d --name egress --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --health-interval 2s --health-start-period 2s \
+            -p 127.0.0.1:4750:4750 "$IMAGE"
+          for _ in $(seq 1 30); do
+            state=$(docker inspect -f '{{.State.Health.Status}}' egress)
+            [ "$state" = healthy ] && exit 0
+            sleep 2
+          done
+          docker logs egress; exit 1
 
-      # Dennis' SSH is closed to the internet (OCI firewall: home IP only), so
-      # the job joins the tailnet as an ephemeral node tagged `tag:ci`. No
-      # Tailscale secret is stored: GitHub's OIDC token for THIS repo's
-      # `production` environment is exchanged for the node key (workload
-      # identity federation; the Tailscale credential's subject pins
-      # repo:konstantinosmpouros@72822746/mcp_gateway@1444618073:environment:production). The tailnet
-      # policy lets tag:ci reach only tag:dennis on tcp/22. The node is removed
-      # when the job ends.
-      - name: Join the tailnet (ephemeral, tag:ci)
-        uses: tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd # v4.2.0
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          audience: ${{ secrets.TS_AUDIENCE }}
-          tags: tag:ci
-          ping: ${{ secrets.DENNIS_SSH_HOST }}
-
-      # The forced command ignores everything but $SSH_ORIGINAL_COMMAND (the
-      # sha) and prints one line per step; its exit code is this step's.
-      - name: Deploy over SSH
-        env:
-          SSH_HOST: ${{ secrets.DENNIS_SSH_HOST }}
-          SSH_USER: ${{ secrets.DENNIS_SSH_USER }}
+      # A refusal is the proxy's own 407 (its CONNECT answer for https, its
+      # response for plain http). Asserting that code, not just a failed curl,
+      # proves the proxy refused: the metadata service fails a request anyway.
+      - name: Refuses private and metadata addresses, allows a public site
         run: |
-          dir="$RUNNER_TEMP/dennis-ssh"
-          ssh -T \
-            -i "$dir/id_ed25519" \
-            -o IdentitiesOnly=yes \
-            -o UserKnownHostsFile="$dir/known_hosts" \
-            -o GlobalKnownHostsFile=/dev/null \
-            -o StrictHostKeyChecking=yes \
-            -o BatchMode=yes \
-            -o ConnectTimeout=30 \
-            -o ServerAliveInterval=15 \
-            -o ServerAliveCountMax=4 \
-            "$SSH_USER@$SSH_HOST" "$GITHUB_SHA"
+          failed=0
+          for target in https://169.254.169.254/ https://10.0.0.1/ https://127.0.0.1/; do
+            code=$(curl -s --max-time 15 -x http://127.0.0.1:4750 -o /dev/null -w '%{http_connect}' "$target" || true)
+            if [ "$code" = 407 ]; then echo "refused: $target"; else
+              echo "::error::$target: expected the proxy's 407, got CONNECT '$code'"; failed=1; fi
+          done
+          code=$(curl -s --max-time 15 -x http://127.0.0.1:4750 -o /dev/null -w '%{http_code}' http://169.254.169.254/ || true)
+          if [ "$code" = 407 ]; then echo "refused: http://169.254.169.254/"; else
+            echo "::error::http://169.254.169.254/: expected the proxy's 407, got '$code'"; failed=1; fi
+          curl -sS -f --max-time 20 -x http://127.0.0.1:4750 -o /dev/null https://github.com/ \
+            && echo "allowed: https://github.com/" \
+            || { echo "::error::a public HTTPS site did not go through"; failed=1; }
+          exit $failed
 
-      - name: Remove the SSH key
+      - name: Proxy logs
         if: always()
-        run: rm -rf "$RUNNER_TEMP/dennis-ssh"
+        run: docker logs egress || true

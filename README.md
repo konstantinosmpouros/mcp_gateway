@@ -1,23 +1,32 @@
 # mcp_gateway
 
-The MCP tool gateway for [mAgenticX](../magenticx): the upstream `docker/mcp-gateway` image (dind variant) serving a curated Model Context Protocol catalog over SSE at `http://mcp_gateway:8005/sse` for magenticx's `agents` service. Active servers: `tavily`, `arxiv-mcp-server`.
+Ready-made ways to put a gateway between an app and the Model Context Protocol (MCP) servers it uses. Each implementation lives in its own folder under [`implementations/`](implementations/), runs on its own with Docker Compose, and has its own README. An app picks the one that fits how it gets its MCP servers.
 
-| File | Purpose |
-| --- | --- |
-| `mcp_catalog.yaml` | Docker MCP catalog; only the ids in `--servers` run |
-| `mcp_config.yaml` | Per-server config |
-| `mcp_secret.example.env` | Template for the gitignored `mcp_secret.env` |
-| `docker-compose.yaml` | Local — joins magenticx's `mcp_net` |
-| `docker-compose-denis.yaml` | Dennis — plain Compose (Swarm can't run dind), `mcp_gateway` overlay |
+| Implementation | Kind | What it does | Use it when |
+| --- | --- | --- | --- |
+| [`docker-mcp-gateway`](implementations/docker-mcp-gateway/) | Tool gateway | Runs MCP servers from a curated catalog (each in its own container on an inner Docker daemon) and serves them over SSE at one endpoint. Holds the servers' API keys. | The platform chooses the MCP servers and holds their keys (e.g. Tavily, arXiv for every user). |
+| [`smokescreen-egress`](implementations/smokescreen-egress/) | Egress proxy | An HTTP CONNECT proxy (Stripe Smokescreen) that lets the app reach **public** addresses only. It runs no server and sees no content: TLS goes end to end. | Users add their own remote MCP servers (arbitrary URLs) and the app must not be tricked into reaching its own network, the host or the cloud metadata service. |
 
-## Run locally
+The two can be combined: an app can use a tool gateway for its built-in servers and the egress proxy for the servers its users add.
 
-```sh
-cp mcp_secret.example.env mcp_secret.env   # fill in tavily.api_token
-# start magenticx first (it creates the mcp_net network), then:
-docker compose up -d
+## Layout
+
+```
+implementations/
+  docker-mcp-gateway/   docker-compose.yaml, mcp_catalog.yaml, mcp_config.yaml, mcp_secret.example.env
+  smokescreen-egress/   Dockerfile, healthcheck/, smokescreen.yaml (strict), smokescreen.local.yaml, docker-compose.yaml
+ci/                     static checks, one script per implementation that needs one
+.github/workflows/      CI: validate everything, then one job per implementation
 ```
 
-Gateway stuck on `Waiting for dockerd...`? `docker compose up -d --force-recreate --no-deps mcp_gateway` — a plain `docker restart` won't fix it.
+## Adding an implementation
 
-Deployment on Dennis is automated by the CI/CD pipeline ([`.github/workflows/pipeline.yml`](.github/workflows/pipeline.yml)) over a locked-down SSH key; the operational runbook is kept privately.
+1. A new folder under `implementations/<name>/` with its own `docker-compose.yaml` (fixed project name) and `README.md` saying what it is, how a client connects, and how it is secured.
+2. A job for it in [`.github/workflows/pipeline.yml`](.github/workflows/pipeline.yml) that builds it and proves it works, not only that its files parse.
+3. A row in the table above.
+
+## CI
+
+[`.github/workflows/pipeline.yml`](.github/workflows/pipeline.yml) runs on every push and pull request: LF line endings, yamllint and `docker compose config` for every implementation, then the catalog checks of `docker-mcp-gateway` and, for `smokescreen-egress`, an image build on amd64 and arm64, a Trivy scan and a live check that private and metadata addresses are refused while a public site goes through.
+
+Nothing is pushed or deployed from this repository: an app that uses an implementation builds or pins it in its own release flow.

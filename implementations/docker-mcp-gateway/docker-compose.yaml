@@ -1,0 +1,62 @@
+# Docker MCP Gateway — a tool gateway: it RUNS MCP servers from a catalog
+# (each in its own container, on its own inner Docker daemon) and serves them to
+# MCP clients over SSE at http://mcp_gateway:8005/sse. Fixed project name, so it
+# doesn't follow the folder.
+#
+# Run: cp mcp_secret.example.env mcp_secret.env (fill it in), then
+#   docker compose up -d
+# A client container reaches it by name on the `mcp_gateway` network (declare
+# that network as `external` in the client's compose); a client on this
+# machine reaches it at http://127.0.0.1:8005/sse.
+name: mcp_gateway
+
+services:
+
+  mcp_gateway: # 8005
+    # The dind variant runs its own Docker daemon so the MCP servers it spawns
+    # never touch the host's — that inner daemon is why it must be privileged
+    # (and why it cannot run as a Swarm service: Swarm ignores privileged).
+    container_name: mcp_gateway
+    image: docker/mcp-gateway:dind-v0.42.1
+    privileged: true
+    command:
+    - --transport=sse
+    - --port=8005
+    # The servers that run: ids from mcp_catalog.yaml, each pinned by digest
+    # (ci/check_docker_mcp_gateway.py checks both).
+    - --servers=tavily,arxiv-mcp-server
+    - --catalog=./app/mcp_catalog.yaml
+    - --secrets=/app/secrets/mcp_secret.env
+    - --config=./app/mcp_config.yaml
+    volumes:
+      - ./mcp_catalog.yaml:/app/mcp_catalog.yaml:ro
+      - ./mcp_config.yaml:/app/mcp_config.yaml:ro
+      - ./mcp_secret.env:/app/secrets/mcp_secret.env:ro
+    # In memory, so every start is clean. A reboot kills this container
+    # mid-flight and Docker *restarts* (not re-creates) it, which kept the inner
+    # dockerd's PID files from the previous run; containerd then refused to
+    # start and the gateway waited for dockerd forever (Dennis, 2026-10-02).
+    # /run, not /var/run: in this image /var/run is a symlink to it.
+    tmpfs:
+      - /run
+    # Healthy = the SSE port is listening (busybox netstat; the image has no ss).
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -ltn | grep -q ':8005 '"]
+      interval: 10s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    # Loopback only: the gateway has no authentication of its own.
+    ports:
+      - "127.0.0.1:8005:8005"
+    restart: unless-stopped
+    networks:
+      - mcp_gateway
+
+
+networks:
+  # Owned here, with a fixed name so client stacks can join it as `external`.
+  # Not internal: the gateway needs the internet to pull MCP server images and
+  # to reach the servers' upstream APIs (Tavily, arXiv).
+  mcp_gateway:
+    name: mcp_gateway
